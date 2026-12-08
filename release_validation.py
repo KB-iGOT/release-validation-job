@@ -16,6 +16,9 @@ GITHUB_BASE = "https://github.com"
 # A commit counts as present when at least this share of its distinctive
 # changes is found in the current release.
 CONTENT_THRESHOLD = 0.90
+# Below this share the few matching lines are treated as coincidence (lines the
+# current release has for other reasons) and the commit counts as missing.
+PARTIAL_THRESHOLD = 0.10
 MAX_LINES_SHOWN = 5
 
 
@@ -368,7 +371,7 @@ def analyse_commit(repo_dir, sha, subject, old_ref, current_ref, identical_patch
         verdict = "present"
     elif reverts:
         verdict = "reverted"
-    elif satisfied:
+    elif satisfied / expected >= PARTIAL_THRESHOLD:
         verdict = "partial"
     else:
         verdict = "missing"
