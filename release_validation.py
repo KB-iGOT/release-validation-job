@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+import datetime
+import functools
 import os
 import shutil
 import subprocess
@@ -11,12 +13,18 @@ from urllib.parse import quote
 
 GITHUB_BASE = "https://github.com"
 
+# A commit counts as present when at least this share of its distinctive
+# changes is found in the current release.
+CONTENT_THRESHOLD = 0.90
+MAX_LINES_SHOWN = 5
+
 
 def run(cmd, cwd=None, check=True):
     result = subprocess.run(
         cmd,
         cwd=cwd,
         text=True,
+        errors="replace",
         capture_output=True
     )
 
@@ -172,86 +180,233 @@ def parse_comparison_rows(csv_path):
     return comparisons
 
 
-def find_cherry_pick_by_trailer(repo_dir, current_ref, sha):
-    """
-    Find a commit in current_ref whose message carries the
-    "(cherry picked from commit <sha>)" line written by `git cherry-pick -x`.
+def get_identical_patch_shas(repo_dir, current_ref, old_ref):
+    """Commits of old_ref that `git cherry` matches to an identical patch in current_ref."""
 
-    `git cherry` only matches byte-identical patches, so a cherry-pick that
-    needed conflict resolution is reported as missing. The -x trailer still
-    identifies it. Returns the sha of the commit in current_ref, or None.
-    """
+    result = run(["git", "cherry", current_ref, old_ref], cwd=repo_dir, check=False)
+    return {
+        line[1:].strip().split(None, 1)[0]
+        for line in result.stdout.splitlines()
+        if line.startswith("-")
+    }
+
+
+def grep_commits(repo_dir, rev_range, text):
+    """Commits in rev_range whose message contains text (fixed string)."""
 
     result = run(
-        [
-            "git",
-            "log",
-            "--format=%H",
-            "-F",
-            f"--grep=cherry picked from commit {sha}",
-            current_ref
-        ],
+        ["git", "log", "--format=%H", "-F", f"--grep={text}", rev_range],
+        cwd=repo_dir,
+        check=False
+    )
+    return result.stdout.split()
+
+
+@functools.lru_cache(maxsize=None)
+def file_lines(repo_dir, ref, path):
+    """Stripped lines of path at ref as a set; None when the file does not exist there."""
+
+    result = run(["git", "show", f"{ref}:{path}"], cwd=repo_dir, check=False)
+    if result.returncode != 0:
+        return None
+    return {line.strip() for line in result.stdout.splitlines()}
+
+
+def blob_id(repo_dir, ref, path):
+    result = run(["git", "rev-parse", "--verify", "-q", f"{ref}:{path}"], cwd=repo_dir, check=False)
+    return result.stdout.strip() or None
+
+
+def is_significant(line):
+    return len(line) > 3 and any(char.isalnum() for char in line)
+
+
+def check_commit_content(repo_dir, sha, old_ref, current_ref):
+    """
+    Verify by content whether the changes of commit `sha` are in current_ref,
+    independent of how they got there (cherry-pick, squash, merge, manual).
+
+    Only distinctive changes that still hold at the tip of old_ref are expected,
+    so a commit that was later reverted or rewritten inside the old release
+    does not count against the current release:
+      - a line the commit added (not in the file before it) that is still in
+        old_ref must be in current_ref
+      - a line the commit removed (not in the file after it) that is still
+        gone in old_ref must not be in current_ref
+
+    Returns {"expected", "satisfied", "problems": {path: [text]}, "unverifiable": [path]}.
+    """
+
+    expected = 0
+    satisfied = 0
+    problems = {}
+    unverifiable = []
+
+    names = run(
+        ["git", "diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "--name-only", sha],
         cwd=repo_dir,
         check=False
     )
 
-    lines = result.stdout.split()
-    return lines[0] if lines else None
-
-
-def get_cherry_pick_statuses(repo_dir, current_ref, old_ref, commit_shas):
-    """
-    Returns (statuses, picked_as).
-    statuses  : sha -> "cherry-picked" | "cherry-picked-modified" |
-                       "not-cherry-picked" | "unknown"
-    picked_as : sha -> sha of the commit in current_ref that records it
-                       (only for "cherry-picked-modified")
-    """
-
-    statuses = {}
-    picked_as = {}
-
-    if not commit_shas:
-        return statuses, picked_as
-
-    cherry_output = run(
-        ["git", "cherry", current_ref, old_ref],
-        cwd=repo_dir,
-        check=False
-    )
-
-    if cherry_output.returncode == 0:
-        for line in cherry_output.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-
-            marker = line[0]
-            if marker not in {"-", "+"}:
-                continue
-
-            parts = line[1:].strip().split(None, 1)
-            if not parts:
-                continue
-
-            sha = parts[0]
-            statuses[sha] = "cherry-picked" if marker == "-" else "not-cherry-picked"
-
-    for sha in commit_shas:
-        statuses.setdefault(sha, "unknown")
-
-    # Second pass: commits git cherry could not match may still have been
-    # cherry-picked with -x (patch differs because of conflict resolution).
-    for sha in commit_shas:
-        if statuses[sha] == "cherry-picked":
+    for path in names.stdout.splitlines():
+        if not path.strip():
             continue
 
-        target = find_cherry_pick_by_trailer(repo_dir, current_ref, sha)
-        if target:
-            statuses[sha] = "cherry-picked-modified"
-            picked_as[sha] = target
+        diff = run(
+            ["git", "show", "--pretty=", "-U0", "--no-color", "--no-renames", sha, "--", path],
+            cwd=repo_dir,
+            check=False
+        )
 
-    return statuses, picked_as
+        added = set()
+        removed = set()
+        in_hunks = False
+        binary = False
+
+        for line in diff.stdout.splitlines():
+            if line.startswith("@@"):
+                in_hunks = True
+            elif not in_hunks:
+                binary = binary or line.startswith("Binary files")
+            elif line.startswith("+"):
+                added.add(line[1:].strip())
+            elif line.startswith("-"):
+                removed.add(line[1:].strip())
+
+        if binary:
+            # No lines to compare: the file must be the same blob in both releases.
+            if blob_id(repo_dir, old_ref, path) != blob_id(repo_dir, current_ref, path):
+                unverifiable.append(path)
+            continue
+
+        before = file_lines(repo_dir, f"{sha}^", path) or set()
+        after = file_lines(repo_dir, sha, path) or set()
+        old = file_lines(repo_dir, old_ref, path) or set()
+        current = file_lines(repo_dir, current_ref, path)
+        current_set = current or set()
+
+        want = {l for l in added if is_significant(l) and l not in before and l in old}
+        unwanted = {l for l in removed if is_significant(l) and l not in after and l not in old}
+
+        missing = sorted(want - current_set)
+        stale = sorted(unwanted & current_set)
+
+        expected += len(want) + len(unwanted)
+        satisfied += len(want) + len(unwanted) - len(missing) - len(stale)
+
+        details = []
+        if missing and current is None:
+            details.append(f"file does not exist in current release ({len(missing)} added line(s) missing)")
+        else:
+            details.extend(f"missing : {l}" for l in missing)
+        details.extend(f"not removed : {l}" for l in stale)
+
+        if details:
+            problems[path] = details
+
+    return {
+        "expected": expected,
+        "satisfied": satisfied,
+        "problems": problems,
+        "unverifiable": unverifiable,
+    }
+
+
+def analyse_commit(repo_dir, sha, subject, old_ref, current_ref, identical_patch_shas):
+    """
+    Gather every signal for one commit and decide a verdict.
+
+    The content check decides. The commit-level signals (identical patch,
+    -x trailer, squash/subject reference, revert) only explain how the change
+    arrived, except where there is no distinctive content to check.
+
+    Returns {"verdict", "evidence": [text], "content": {...}}; verdict is one of
+    present | not-required | reverted | partial | missing | unverifiable.
+    """
+
+    new_commits = f"{old_ref}..{current_ref}"
+    evidence = []
+    carriers = []
+
+    if sha in identical_patch_shas:
+        evidence.append("Identical patch exists in current release (git cherry)")
+
+    picked = grep_commits(repo_dir, current_ref, f"cherry picked from commit {sha}")
+    if picked:
+        carriers.extend(picked)
+        evidence.append("Cherry-picked with -x as " + ", ".join(c[:10] for c in picked))
+
+    # GitHub squash merges list the subject of every squashed commit in the body.
+    referenced = grep_commits(repo_dir, new_commits, subject) if len(subject) >= 15 else []
+    # A revert quotes the subject too; it is reported as a revert below, not as a carrier.
+    revert_commits = set(grep_commits(repo_dir, new_commits, "This reverts commit"))
+    referenced = [c for c in referenced if c not in revert_commits]
+    if referenced:
+        carriers.extend(referenced)
+        evidence.append("Subject referenced by (squash/re-commit) " + ", ".join(c[:10] for c in referenced))
+
+    reverts = []
+    for target in [sha] + carriers:
+        reverts.extend(grep_commits(repo_dir, new_commits, f"This reverts commit {target}"))
+    if reverts:
+        evidence.append("Reverted in current release by " + ", ".join(sorted({c[:10] for c in reverts})))
+
+    if not evidence:
+        evidence.append("No commit in current release refers to this commit")
+
+    content = check_commit_content(repo_dir, sha, old_ref, current_ref)
+    expected = content["expected"]
+    satisfied = content["satisfied"]
+
+    if content["unverifiable"]:
+        verdict = "unverifiable"
+    elif expected == 0:
+        # Nothing distinctive survives at the tip of the old release: reverted or
+        # rewritten there, or the commit only moved/re-added existing lines.
+        verdict = "present" if sha in identical_patch_shas or carriers else "not-required"
+    elif satisfied / expected >= CONTENT_THRESHOLD:
+        verdict = "present"
+    elif reverts:
+        verdict = "reverted"
+    elif satisfied:
+        verdict = "partial"
+    else:
+        verdict = "missing"
+
+    return {"verdict": verdict, "evidence": evidence, "content": content}
+
+
+def trial_merge(repo_dir, current_ref, old_ref):
+    """
+    Merge old_ref into current_ref in memory (needs git >= 2.38).
+
+    Returns (lacking, conflicted) or None when git cannot do it.
+    lacking    : files the merge would change without conflict, i.e. the old
+                 release has changes there that the current release lacks
+    conflicted : files both releases changed differently (inconclusive here,
+                 covered by the per-commit content check)
+    """
+
+    merge = run(
+        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", current_ref, old_ref],
+        cwd=repo_dir,
+        check=False
+    )
+
+    if merge.returncode not in (0, 1):
+        return None
+
+    lines = merge.stdout.splitlines()
+    conflicted = sorted({line for line in lines[1:] if line.strip()})
+
+    diff = run(
+        ["git", "diff", "--name-only", f"{current_ref}^{{tree}}", lines[0]],
+        cwd=repo_dir,
+        check=False
+    )
+    lacking = [f for f in diff.stdout.splitlines() if f.strip() and f not in conflicted]
+
+    return lacking, conflicted
 
 
 def compare_repo(repo, old_release, current_release, username=None, token=None):
@@ -290,7 +445,10 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
             add("ERROR: Unable to clone the repository.")
             if clone_result.stderr.strip():
                 add(clone_result.stderr.strip())
-            return {"status": "error", "report_lines": report_lines}
+            summary = "Unable to clone"
+            if "not found" in clone_result.stderr.lower():
+                summary += ", Repository not found"
+            return {"status": "error", "summary": summary, "report_lines": report_lines}
 
         add("Fetching latest branches and tags...")
         fetch_result = run(
@@ -309,18 +467,18 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
             add("ERROR: Unable to fetch branches and tags.")
             if fetch_result.stderr.strip():
                 add(fetch_result.stderr.strip())
-            return {"status": "error", "report_lines": report_lines}
+            return {"status": "error", "summary": "Unable to fetch branches and tags", "report_lines": report_lines}
 
         old_ref = resolve_ref(tempdir, old_release)
         current_ref = resolve_ref(tempdir, current_release)
 
         if old_ref is None:
             add(f"ERROR: {old_release} not found.")
-            return {"status": "error", "report_lines": report_lines}
+            return {"status": "error", "summary": f"{old_release} not found", "report_lines": report_lines}
 
         if current_ref is None:
             add(f"ERROR: {current_release} not found.")
-            return {"status": "error", "report_lines": report_lines}
+            return {"status": "error", "summary": f"{current_release} not found", "report_lines": report_lines}
 
         add(f"Old Ref     : {old_ref}")
         add(f"Current Ref : {current_ref}")
@@ -352,6 +510,7 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
                 "git",
                 "log",
                 f"{current_ref}..{old_ref}",
+                "--no-merges",
                 "--pretty=format:%H|%an|%ad|%s",
                 "--date=short"
             ],
@@ -362,44 +521,69 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
         if not log.stdout.strip():
             add("SUCCESS")
             add("No missing commits found.")
-            return {"status": "success", "report_lines": report_lines}
+            return {"status": "success", "summary": "No missing commits", "report_lines": report_lines}
 
         add("Commits not reachable from current release (by hash)")
         add("-" * 70)
 
         commit_rows = [line for line in log.stdout.splitlines() if line.strip()]
-        commit_shas = []
+
+        identical_patch_shas = get_identical_patch_shas(tempdir, current_ref, old_ref)
+
+        verdict_text = {
+            "present": "PRESENT - content found in current release",
+            "not-required": (
+                "NOT REQUIRED - nothing distinctive from this commit remains in the "
+                "old release (reverted or rewritten there)"
+            ),
+            "reverted": "REVERTED - content was reverted in current release",
+            "partial": "PARTIALLY PRESENT - some content is missing in current release",
+            "missing": "MISSING - content not found in current release",
+            "unverifiable": "UNVERIFIABLE - binary file differs between releases, check manually",
+        }
+        verdict_counts = dict.fromkeys(verdict_text, 0)
 
         for line in commit_rows:
             sha, author, date, message = line.split("|", 3)
-            commit_shas.append(sha)
 
-        cherry_pick_statuses, picked_as = get_cherry_pick_statuses(
-            tempdir,
-            current_ref,
-            old_ref,
-            commit_shas
-        )
-
-        for line in commit_rows:
-            sha, author, date, message = line.split("|", 3)
-            status = cherry_pick_statuses.get(sha, "unknown")
-            status_text = {
-                "cherry-picked": "Equivalent patch exists in current release",
-                "cherry-picked-modified": (
-                    "Cherry-picked with -x as "
-                    f"{picked_as.get(sha, '?')} (patch differs - "
-                    "conflict resolved or modified, review recommended)"
-                ),
-                "not-cherry-picked": "No equivalent patch found in current release",
-                "unknown": "Unable to determine from git cherry"
-            }
+            analysis = analyse_commit(
+                tempdir,
+                sha,
+                message,
+                old_ref,
+                current_ref,
+                identical_patch_shas
+            )
+            content = analysis["content"]
+            verdict_counts[analysis["verdict"]] += 1
 
             add(f"Commit : {sha}")
             add(f"Author : {author}")
             add(f"Date   : {date}")
             add(f"Message: {message}")
-            add(f"Cherry-pick status : {status_text.get(status, status)}")
+            add(f"Verdict: {verdict_text[analysis['verdict']]}")
+
+            if content["expected"]:
+                percent = 100 * content["satisfied"] / content["expected"]
+                add(
+                    f"Content: {content['satisfied']}/{content['expected']} "
+                    f"distinctive changes found in current release ({percent:.0f}%)"
+                )
+            else:
+                add("Content: no distinctive changes to check")
+
+            for item in analysis["evidence"]:
+                add(f"Evidence: {item}")
+
+            for path, details in content["problems"].items():
+                add(f"   ! {path}")
+                for detail in details[:MAX_LINES_SHOWN]:
+                    add(f"       {detail}")
+                if len(details) > MAX_LINES_SHOWN:
+                    add(f"       ... {len(details) - MAX_LINES_SHOWN} more")
+
+            for path in content["unverifiable"]:
+                add(f"   ! {path} (binary, differs between releases)")
 
             files = run(
                 [
@@ -421,26 +605,75 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
 
             add("-" * 70)
 
-        values = list(cherry_pick_statuses.values())
-        not_picked = sum(1 for value in values if value == "not-cherry-picked")
-        unknown = sum(1 for value in values if value == "unknown")
-
-        add("Cherry-pick summary")
+        add("Trial merge of old release into current release")
         add("-" * 70)
-        add(f"Cherry-picked (identical patch) : {sum(1 for value in values if value == 'cherry-picked')}")
-        add(f"Cherry-picked (-x, modified)    : {sum(1 for value in values if value == 'cherry-picked-modified')}")
-        add(f"Not cherry-picked               : {not_picked}")
-        add(f"Unknown status                  : {unknown}")
+
+        lacking = []
+        merge_result = trial_merge(tempdir, current_ref, old_ref)
+
+        if merge_result is None:
+            add("Skipped (needs git 2.38 or newer).")
+        else:
+            lacking, conflicted = merge_result
+
+            if lacking:
+                add(f"{len(lacking)} file(s) have old-release changes that current release lacks:")
+                for file_name in lacking:
+                    add(f"   ! {file_name}")
+            else:
+                add("No file has old-release changes that would merge cleanly into current release.")
+
+            if conflicted:
+                add(
+                    f"{len(conflicted)} file(s) changed differently in both releases "
+                    "(inconclusive here, covered by the content check above):"
+                )
+                for file_name in conflicted:
+                    add(f"   - {file_name}")
+
         add("")
 
-        if not_picked == 0 and unknown == 0:
+        failed = sum(
+            verdict_counts[name]
+            for name in ["reverted", "partial", "missing", "unverifiable"]
+        )
+
+        add("Summary")
+        add("-" * 70)
+        add(f"Present              : {verdict_counts['present']}")
+        add(f"Not required         : {verdict_counts['not-required']}")
+        add(f"Partially present    : {verdict_counts['partial']}")
+        add(f"Missing              : {verdict_counts['missing']}")
+        add(f"Reverted in current  : {verdict_counts['reverted']}")
+        add(f"Unverifiable         : {verdict_counts['unverifiable']}")
+        add(f"Files lacking changes: {len(lacking)} (trial merge)")
+        add("")
+
+        if failed == 0 and not lacking:
             add("SUCCESS")
-            add("All commits from the old release are cherry-picked into the current release.")
-            return {"status": "success", "report_lines": report_lines}
+            add("The content of every old-release commit is in the current release.")
+            return {
+                "status": "success",
+                "summary": f"No missing commits ({len(commit_rows)} verified present by content)",
+                "report_lines": report_lines
+            }
 
         add("FAILED")
-        add(f"{not_picked + unknown} commit(s) from the old release are missing in the current release.")
-        return {"status": "missing_commits", "report_lines": report_lines}
+        if failed:
+            add(f"{failed} commit(s) from the old release are not fully in the current release.")
+        if lacking:
+            add(f"{len(lacking)} file(s) have old-release changes that the current release lacks.")
+
+        summary = (
+            f"Missing commits ({verdict_counts['missing']}), "
+            f"Partially present ({verdict_counts['partial']}), "
+            f"Reverted ({verdict_counts['reverted']}), "
+            f"Unverifiable ({verdict_counts['unverifiable']}), "
+            f"Present ({verdict_counts['present'] + verdict_counts['not-required']})"
+        )
+        if lacking:
+            summary += f", Files lacking changes ({len(lacking)})"
+        return {"status": "missing_commits", "summary": summary, "report_lines": report_lines}
 
     finally:
         shutil.rmtree(tempdir, ignore_errors=True)
@@ -454,6 +687,10 @@ def main():
     parser.add_argument("--current")
     parser.add_argument("--csv", help="CSV file with repo, old, current columns")
     parser.add_argument("--report-file", help="Optional file to write the combined report")
+    parser.add_argument(
+        "--csv-output",
+        help="Status CSV file to write (default: release_status_<YYYYMMDD_HHMMSS>.csv)"
+    )
 
     args = parser.parse_args()
 
@@ -470,6 +707,7 @@ def main():
         comparisons = [{"repo": args.repo, "old": args.old, "current": args.current}]
 
     report_lines = []
+    status_rows = []
     success_count = 0
     missing_commits_count = 0
     error_count = 0
@@ -483,10 +721,15 @@ def main():
 
         if result["status"] == "success":
             success_count += 1
+            status = f"✅ Success — {result['summary']}"
         elif result["status"] == "missing_commits":
             missing_commits_count += 1
+            status = f"❌ {result['summary']}"
         else:
             error_count += 1
+            status = f"⚠️ Error — {result['summary']}"
+
+        status_rows.append([item["repo"], item["old"], item["current"], status])
 
     report_lines.append("")
     report_lines.append("SUMMARY")
@@ -503,6 +746,17 @@ def main():
         with open(args.report_file, "w", encoding="utf-8") as handle:
             handle.write("\n".join(report_lines))
         print(f"Report written to {args.report_file}")
+
+    csv_output = args.csv_output or (
+        f"release_status_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    )
+
+    # utf-8-sig so Excel shows the status symbols correctly
+    with open(csv_output, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["Repository", "Old Release", "Current Release", "Status"])
+        writer.writerows(status_rows)
+    print(f"Status CSV written to {csv_output}")
 
     if error_count:
         sys.exit(2)
