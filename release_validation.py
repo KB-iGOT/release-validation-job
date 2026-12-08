@@ -172,6 +172,88 @@ def parse_comparison_rows(csv_path):
     return comparisons
 
 
+def find_cherry_pick_by_trailer(repo_dir, current_ref, sha):
+    """
+    Find a commit in current_ref whose message carries the
+    "(cherry picked from commit <sha>)" line written by `git cherry-pick -x`.
+
+    `git cherry` only matches byte-identical patches, so a cherry-pick that
+    needed conflict resolution is reported as missing. The -x trailer still
+    identifies it. Returns the sha of the commit in current_ref, or None.
+    """
+
+    result = run(
+        [
+            "git",
+            "log",
+            "--format=%H",
+            "-F",
+            f"--grep=cherry picked from commit {sha}",
+            current_ref
+        ],
+        cwd=repo_dir,
+        check=False
+    )
+
+    lines = result.stdout.split()
+    return lines[0] if lines else None
+
+
+def get_cherry_pick_statuses(repo_dir, current_ref, old_ref, commit_shas):
+    """
+    Returns (statuses, picked_as).
+    statuses  : sha -> "cherry-picked" | "cherry-picked-modified" |
+                       "not-cherry-picked" | "unknown"
+    picked_as : sha -> sha of the commit in current_ref that records it
+                       (only for "cherry-picked-modified")
+    """
+
+    statuses = {}
+    picked_as = {}
+
+    if not commit_shas:
+        return statuses, picked_as
+
+    cherry_output = run(
+        ["git", "cherry", current_ref, old_ref],
+        cwd=repo_dir,
+        check=False
+    )
+
+    if cherry_output.returncode == 0:
+        for line in cherry_output.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+
+            marker = line[0]
+            if marker not in {"-", "+"}:
+                continue
+
+            parts = line[1:].strip().split(None, 1)
+            if not parts:
+                continue
+
+            sha = parts[0]
+            statuses[sha] = "cherry-picked" if marker == "-" else "not-cherry-picked"
+
+    for sha in commit_shas:
+        statuses.setdefault(sha, "unknown")
+
+    # Second pass: commits git cherry could not match may still have been
+    # cherry-picked with -x (patch differs because of conflict resolution).
+    for sha in commit_shas:
+        if statuses[sha] == "cherry-picked":
+            continue
+
+        target = find_cherry_pick_by_trailer(repo_dir, current_ref, sha)
+        if target:
+            statuses[sha] = "cherry-picked-modified"
+            picked_as[sha] = target
+
+    return statuses, picked_as
+
+
 def compare_repo(repo, old_release, current_release, username=None, token=None):
     report_lines = []
 
@@ -282,16 +364,42 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
             add("No missing commits found.")
             return {"status": "success", "report_lines": report_lines}
 
-        add("Missing Commits")
+        add("Commits not reachable from current release (by hash)")
         add("-" * 70)
 
-        for line in log.stdout.splitlines():
+        commit_rows = [line for line in log.stdout.splitlines() if line.strip()]
+        commit_shas = []
+
+        for line in commit_rows:
             sha, author, date, message = line.split("|", 3)
+            commit_shas.append(sha)
+
+        cherry_pick_statuses, picked_as = get_cherry_pick_statuses(
+            tempdir,
+            current_ref,
+            old_ref,
+            commit_shas
+        )
+
+        for line in commit_rows:
+            sha, author, date, message = line.split("|", 3)
+            status = cherry_pick_statuses.get(sha, "unknown")
+            status_text = {
+                "cherry-picked": "Equivalent patch exists in current release",
+                "cherry-picked-modified": (
+                    "Cherry-picked with -x as "
+                    f"{picked_as.get(sha, '?')} (patch differs - "
+                    "conflict resolved or modified, review recommended)"
+                ),
+                "not-cherry-picked": "No equivalent patch found in current release",
+                "unknown": "Unable to determine from git cherry"
+            }
 
             add(f"Commit : {sha}")
             add(f"Author : {author}")
             add(f"Date   : {date}")
             add(f"Message: {message}")
+            add(f"Cherry-pick status : {status_text.get(status, status)}")
 
             files = run(
                 [
@@ -313,6 +421,25 @@ def compare_repo(repo, old_release, current_release, username=None, token=None):
 
             add("-" * 70)
 
+        values = list(cherry_pick_statuses.values())
+        not_picked = sum(1 for value in values if value == "not-cherry-picked")
+        unknown = sum(1 for value in values if value == "unknown")
+
+        add("Cherry-pick summary")
+        add("-" * 70)
+        add(f"Cherry-picked (identical patch) : {sum(1 for value in values if value == 'cherry-picked')}")
+        add(f"Cherry-picked (-x, modified)    : {sum(1 for value in values if value == 'cherry-picked-modified')}")
+        add(f"Not cherry-picked               : {not_picked}")
+        add(f"Unknown status                  : {unknown}")
+        add("")
+
+        if not_picked == 0 and unknown == 0:
+            add("SUCCESS")
+            add("All commits from the old release are cherry-picked into the current release.")
+            return {"status": "success", "report_lines": report_lines}
+
+        add("FAILED")
+        add(f"{not_picked + unknown} commit(s) from the old release are missing in the current release.")
         return {"status": "missing_commits", "report_lines": report_lines}
 
     finally:
